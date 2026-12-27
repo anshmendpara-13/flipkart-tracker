@@ -9,11 +9,11 @@ for name in ("DATABASE_URL", "APP_PASSWORD", "RENDER", "VERCEL"):
 import flipkart_tracker as t
 
 LINK = "https://www.flipkart.com/mb-shopee-printed-bollywood-chiffon-saree/p/itmc703a0fe5b5b2?pid=SARHKHP4D63EKNG8"
-ROW = {"expected": 499, "old_hash": "ffff0000ffff0000", "old_seller": "ShopA"}
+ROW = {"expected": 499, "old_image": "https://img/a.jpg", "old_seller": "ShopA"}
 
 
 def page(**change):
-    return {"price": 499, "stock": True, "hash": "ffff0000ffff0000", "seller": "ShopA", **change}
+    return {"price": 499, "stock": True, "image": "https://img/a.jpg", "seller": "ShopA", **change}
 
 
 class Tests(unittest.TestCase):
@@ -45,7 +45,7 @@ class Tests(unittest.TestCase):
 
     def test_statuses(self):
         cases = [({}, "OK"), ({"price": 550}, "Price changed"), ({"price": 450}, "Price changed"),
-                 ({"hash": "0000ffff0000ffff"}, "Image changed"),
+                 ({"image": "https://img/b.jpg"}, "Image changed"),
                  ({"seller": "ShopB"}, "Fulfiller changed"), ({"stock": False}, "Out of stock")]
         for change, status in cases:
             self.assertEqual(t.compare(ROW, page(**change)), status, change)
@@ -79,6 +79,23 @@ class Tests(unittest.TestCase):
         self.add(name="=1+1")
         sheet = load_workbook(io.BytesIO(self.web.get("/export").data)).active
         self.assertEqual((sheet["A2"].value, sheet["A2"].data_type, sheet["C2"].value), ("=1+1", "s", 499))
+
+    def test_check(self):
+        page_html = ('<script type="application/ld+json">[{"@type":"Product","image":"https://img/a.jpg",'
+                     '"offers":{"price":499}}]</script><div>Fulfilled by <span>ShopA</span></div>')
+        self.add()
+        real = t.read_page
+        try:
+            t.read_page = lambda url: t.parse_page(page_html)
+            self.web.post("/check/SARHKHP4D63EKNG8")
+            row = self.rows()[0]
+            self.assertEqual((row["status"], row["price"], row["seller"]), ("OK", 499, "ShopA"))
+            t.read_page = lambda url: t.parse_page("<p>blocked</p>")
+            reply = self.web.post("/check/SARHKHP4D63EKNG8").get_json()
+            self.assertIn("Check failed", reply["problem"])
+            self.assertEqual(self.rows()[0]["price"], 499)
+        finally:
+            t.read_page = real
 
     def test_delete(self):
         self.add()
