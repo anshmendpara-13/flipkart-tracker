@@ -4,10 +4,10 @@ Install:  pip install flask playwright pillow imagehash
           (uses Microsoft Edge, no browser download needed)
 Run:      python flipkart_tracker.py   then open http://127.0.0.1:5000
 """
-import hashlib, hmac, io, json, os, re, sqlite3, threading, time
+import hashlib, hmac, io, json, os, re, sqlite3, ssl, threading, time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 from flask import Flask, request, jsonify, session, redirect, send_file
 
@@ -27,20 +27,35 @@ lock = threading.Lock()  # only one refresh at a time
 problem = ""
 
 
+class Rows(list):
+    def fetchall(self):
+        return self
+
+    def fetchone(self):
+        return self[0] if self else None
+
+
 class Database:
     def __init__(self):
         if DATABASE_URL:
-            import psycopg
-            from psycopg.rows import dict_row
-            self.con = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+            import pg8000.dbapi  # pure Python, no DLL for Windows to block
+            u = urlparse(DATABASE_URL.strip())
+            local = u.hostname in ("localhost", "127.0.0.1") or "." not in u.hostname
+            self.con = pg8000.dbapi.connect(
+                user=unquote(u.username), password=unquote(u.password or ""), host=u.hostname,
+                port=u.port or 5432, database=u.path.lstrip("/"), timeout=30,
+                ssl_context=None if local else ssl.create_default_context())
         else:
             self.con = sqlite3.connect(DB, timeout=30)
             self.con.row_factory = sqlite3.Row
 
     def execute(self, sql, args=()):
-        if DATABASE_URL:
-            sql = sql.replace("%", "%%").replace("?", "%s")
-        return self.con.execute(sql, args)
+        if not DATABASE_URL:
+            return self.con.execute(sql, args)
+        cur = self.con.cursor()
+        cur.execute(sql.replace("%", "%%").replace("?", "%s"), args)
+        names = [d[0] for d in cur.description or []]
+        return Rows(dict(zip(names, r)) for r in cur.fetchall()) if names else Rows()
 
 
 @contextmanager
