@@ -9,21 +9,19 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 
-import imagehash
-from PIL import Image
 from flask import Flask, request, jsonify, session, redirect, send_file
-from playwright.sync_api import sync_playwright
 
 DB = "tracker.db"
 DATABASE_URL = os.environ.get("DATABASE_URL")  # set on Render (Postgres)
 PASSWORD = os.environ.get("APP_PASSWORD")
-if os.environ.get("RENDER") and not (PASSWORD and DATABASE_URL):
-    raise SystemExit("Set APP_PASSWORD and DATABASE_URL in Render")
+HOSTED = bool(os.environ.get("VERCEL") or os.environ.get("RENDER"))  # hosted site only shows data
+if HOSTED and not (PASSWORD and DATABASE_URL):
+    raise SystemExit("Set APP_PASSWORD and DATABASE_URL")
 CHANNEL = os.environ.get("BROWSER_CHANNEL", "msedge" if os.name == "nt" else "") or None
 DELAY = 5  # seconds between products
 app = Flask(__name__)
 app.secret_key = hashlib.sha256(("key:" + PASSWORD).encode()).hexdigest() if PASSWORD else os.urandom(32)
-app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=HOSTED,
                   PERMANENT_SESSION_LIFETIME=30 * 86400)
 lock = threading.Lock()  # only one refresh at a time
 problem = ""
@@ -97,6 +95,8 @@ def read_fulfiller(page):
 
 
 def read_page(page, url):
+    import imagehash
+    from PIL import Image
     page.goto(url, timeout=45000, wait_until="domcontentloaded")
     page.wait_for_timeout(2000)
     product = None
@@ -125,6 +125,7 @@ def read_page(page, url):
 
 
 def compare(row, new):
+    import imagehash
     issues = []
     if not new["stock"]:
         issues.append("Out of stock")
@@ -141,6 +142,7 @@ def refresh_all():
     global problem
     problem = ""
     try:
+        from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             browser = p.chromium.launch(channel=CHANNEL)
             page = browser.new_page(viewport={"width": 1366, "height": 800})
@@ -176,7 +178,7 @@ def refresh_all():
 
 @app.post("/refresh")
 def refresh():
-    if lock.acquire(blocking=False):
+    if not HOSTED and lock.acquire(blocking=False):
         threading.Thread(target=refresh_all, daemon=True).start()
     return jsonify(ok=True)
 
@@ -207,7 +209,7 @@ def add():
 def products():
     with db() as con:
         rows = [dict(r) for r in con.execute("SELECT * FROM products")]
-    return jsonify(rows=rows, running=lock.locked(), problem=problem)
+    return jsonify(rows=rows, running=lock.locked(), problem=problem, can_check=not HOSTED)
 
 
 @app.post("/accept/<pid>")
@@ -327,6 +329,7 @@ async function load(){
   const d=await call('/products'); if(!d) return;
   rows=d.rows; if(d.problem) $('note').textContent=d.problem;
   $('go').disabled=d.running; $('go').textContent=d.running?'Checking...':'Refresh now';
+  $('go').hidden=!d.can_check;
   draw();
   if(d.running) timer=setTimeout(load,4000);
   else if(again){again=false;refresh()}

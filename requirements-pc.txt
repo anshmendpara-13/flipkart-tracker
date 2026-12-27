@@ -1,0 +1,6 @@
+flask
+playwright
+pillow
+imagehash
+psycopg[binary]
+openpyxl
