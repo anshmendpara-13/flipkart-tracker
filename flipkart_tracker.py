@@ -1,10 +1,9 @@
 """
-Flipkart mapped-product tracker
-Install:  pip install flask playwright pillow imagehash
-          (uses Microsoft Edge, no browser download needed)
-Run:      python flipkart_tracker.py   then open http://127.0.0.1:5000
+Flipkart mapped-product tracker (runs on Vercel, no browser needed)
+Local run:  pip install -r requirements.txt   then   python flipkart_tracker.py
 """
-import hashlib, hmac, io, json, os, re, sqlite3, ssl, threading, time
+import hashlib, hmac, io, json, os, re, sqlite3, ssl, time
+from urllib.request import Request, urlopen
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs, unquote
@@ -14,19 +13,14 @@ from flask import Flask, request, jsonify, session, redirect, send_file
 DB = "tracker.db"
 DATABASE_URL = os.environ.get("DATABASE_URL")  # set on Render (Postgres)
 PASSWORD = os.environ.get("APP_PASSWORD")
-HOSTED = bool(os.environ.get("VERCEL") or os.environ.get("RENDER"))  # hosted site only shows data
+HOSTED = bool(os.environ.get("VERCEL") or os.environ.get("RENDER"))
 if HOSTED and not (PASSWORD and DATABASE_URL):
     raise SystemExit("Set APP_PASSWORD and DATABASE_URL")
-CHANNEL = os.environ.get("BROWSER_CHANNEL", "msedge" if os.name == "nt" else "") or None
-DELAY = 5  # seconds between products
+VERSION = "v5"  # shown in the page header
 app = Flask(__name__)
 app.secret_key = hashlib.sha256(("key:" + PASSWORD).encode()).hexdigest() if PASSWORD else os.urandom(32)
 app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=HOSTED,
                   PERMANENT_SESSION_LIFETIME=30 * 86400)
-lock = threading.Lock()  # only one refresh at a time
-problem = ""
-
-
 class Rows(list):
     def fetchall(self):
         return self
@@ -94,108 +88,84 @@ def fulfilled_by(text):
     return re.sub(r"\s*\d\.\d.*$", "", m.group(1)).strip() if m else ""  # drop rating
 
 
-def read_fulfiller(page):
-    line = page.get_by_text(re.compile(r"Full?filled\s+by", re.I))
-    page.mouse.move(600, 500)
-    for _ in range(20):  # the line loads only after scrolling down to it
-        if line.count():
-            name = fulfilled_by(line.first.inner_text())
-            if not name:  # name can sit in the block around the label
-                name = fulfilled_by(line.first.locator("..").inner_text())
-            if name:
-                return name
-        page.mouse.wheel(0, 500)
-        page.wait_for_timeout(600)
-    return ""
-
-
-def read_page(page, url):
-    import imagehash
-    from PIL import Image
-    page.goto(url, timeout=45000, wait_until="domcontentloaded")
-    page.wait_for_timeout(2000)
+def parse_page(html):
     product = None
-    for text in page.locator('script[type="application/ld+json"]').all_text_contents():
+    for text in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
         data = json.loads(text)
         for item in data if isinstance(data, list) else [data]:
-            if item.get("@type") == "Product":
+            if isinstance(item, dict) and item.get("@type") == "Product":
                 product = item
     if not product:
-        raise ValueError("product data not found")
+        raise ValueError("Flipkart did not send product data (blocked or page changed)")
     offer = product.get("offers") or {}
     if isinstance(offer, list):
         offer = offer[0]
     image = product.get("image")
     if isinstance(image, list):
         image = image[0]
-    seller = read_fulfiller(page)
-    raw = page.request.get(image).body()
+    plain = re.sub(r"<[^>]+>", "\n", re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S))
+    plain = re.sub(r"\n\s*", "\n", plain)
     return {
         "price": float(str(offer["price"]).replace(",", "")),
         "stock": "OutOfStock" not in str(offer.get("availability", "")),
-        "image": image,
-        "seller": seller,
-        "hash": str(imagehash.phash(Image.open(io.BytesIO(raw)))),
+        "image": str(image or ""),
+        "seller": fulfilled_by(plain),
     }
 
 
+def log(*parts):
+    print("[tracker]", *parts, flush=True)  # visible in Vercel > Logs
+
+
+def read_page(url):
+    log("opening", url)
+    req = Request(url, headers={"User-Agent": "MappedProductTracker/1.0", "Accept-Language": "en-IN"})
+    with urlopen(req, timeout=20) as res:
+        html = res.read().decode("utf-8", errors="replace")
+        log("got HTTP", res.status, len(html), "characters")
+    return parse_page(html)
+
+
+def image_id(url):
+    return urlparse(url or "").path.rsplit("/", 1)[-1]
+
+
 def compare(row, new):
-    import imagehash
     issues = []
     if not new["stock"]:
         issues.append("Out of stock")
     if abs(new["price"] - row["expected"]) >= 1:
         issues.append("Price changed")
-    if row["old_hash"] and imagehash.hex_to_hash(new["hash"]) - imagehash.hex_to_hash(row["old_hash"]) > 6:
+    if row["old_image"] and new["image"] and image_id(new["image"]) != image_id(row["old_image"]):
         issues.append("Image changed")
     if row["old_seller"] and new["seller"] and new["seller"] != row["old_seller"]:
         issues.append("Fulfiller changed")
     return ", ".join(issues) or "OK"
 
 
-def refresh_all():
-    global problem
-    problem = ""
+@app.post("/check/<pid>")
+def check(pid):
+    with db() as con:
+        row = con.execute("SELECT * FROM products WHERE pid=?", (pid,)).fetchone()
+    if not row:
+        return jsonify(error="product not found"), 404
+    now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d-%m %H:%M")
     try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(channel=CHANNEL)
-            page = browser.new_page(viewport={"width": 1366, "height": 800})
-            with db() as con:
-                rows = con.execute("SELECT * FROM products ORDER BY checked").fetchall()
-            for row in rows:
-                now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d-%m %H:%M")
-                try:
-                    n = read_page(page, row["url"])
-                    with db() as con:
-                        # read again: the price may have been edited during the check
-                        cur = con.execute("SELECT * FROM products WHERE pid=?", (row["pid"],)).fetchone()
-                        if cur:
-                            con.execute("""UPDATE products SET price=?, image=?, hash=?, seller=?,
-                                old_seller=COALESCE(NULLIF(old_seller,''),?),
-                                old_image=COALESCE(old_image,?), old_hash=COALESCE(old_hash,?),
-                                status=?, checked=? WHERE pid=?""",
-                                (n["price"], n["image"], n["hash"], n["seller"], n["seller"], n["image"], n["hash"],
-                                 compare(cur, n), now, row["pid"]))
-                except Exception as e:
-                    print(row["pid"], e)
-                    with db() as con:
-                        con.execute("UPDATE products SET status='Check failed', checked=? WHERE pid=?",
-                                    (now, row["pid"]))
-                time.sleep(DELAY)
-            browser.close()
+        n = read_page(row["url"])
     except Exception as e:
-        print(e)
-        problem = "Could not start the check. See the PowerShell window."
-    finally:
-        lock.release()
-
-
-@app.post("/refresh")
-def refresh():
-    if not HOSTED and lock.acquire(blocking=False):
-        threading.Thread(target=refresh_all, daemon=True).start()
-    return jsonify(ok=True)
+        log(pid, "failed:", type(e).__name__, e)
+        with db() as con:
+            con.execute("UPDATE products SET status='Check failed', checked=? WHERE pid=?", (now, pid))
+        return jsonify(problem=f"Check failed: {e}")
+    with db() as con:
+        cur = con.execute("SELECT * FROM products WHERE pid=?", (pid,)).fetchone()
+        if cur:
+            con.execute("""UPDATE products SET price=?, image=?, seller=?,
+                old_seller=COALESCE(NULLIF(old_seller,''),?), old_image=COALESCE(NULLIF(old_image,''),?),
+                status=?, checked=? WHERE pid=?""",
+                (n["price"], n["image"], n["seller"], n["seller"], n["image"], compare(cur, n), now, pid))
+    log(pid, "read", n)
+    return jsonify(problem="", found=f"price {n['price']}, fulfilled by {n['seller'] or 'not found'}")
 
 
 def save(link, name, price):
@@ -224,13 +194,13 @@ def add():
 def products():
     with db() as con:
         rows = [dict(r) for r in con.execute("SELECT * FROM products")]
-    return jsonify(rows=rows, running=lock.locked(), problem=problem, can_check=not HOSTED)
+    return jsonify(rows=rows)
 
 
 @app.post("/accept/<pid>")
 def accept(pid):
     with db() as con:
-        con.execute("""UPDATE products SET expected=price, old_image=image, old_hash=hash,
+        con.execute("""UPDATE products SET expected=price, old_image=image,
             old_seller=COALESCE(NULLIF(seller,''),old_seller),
             status=CASE WHEN status LIKE '%Out of stock%' THEN 'Out of stock' ELSE 'OK' END
             WHERE pid=? AND status LIKE '%changed%'""", (pid,))
@@ -305,7 +275,7 @@ LOGIN = STYLE + """<header><h1>Mapped product tracker</h1></header>
 <label for="pw">Password</label><input id="pw" type="password" name="password" required autofocus>
 <button class="main">Log in</button><p id="note">MESSAGE</p></form></main>"""
 
-HTML = STYLE + """<header><h1>Mapped product tracker</h1>LOGOUT</header>
+HTML = STYLE + """<header><h1>Mapped product tracker <small>"""+VERSION+"""</small></h1>LOGOUT</header>
 <main>
 <form class="panel add" onsubmit="addOne(event)">
 <input name="link" placeholder="Flipkart product link" aria-label="Product link" required>
@@ -319,6 +289,7 @@ HTML = STYLE + """<header><h1>Mapped product tracker</h1>LOGOUT</header>
 <button id="go" onclick="refresh()">Refresh now</button>
 <button id="view" onclick="toggle()"></button><a class="btn" href="/export">Download Excel</a></div>
 <div id="list"></div>
+<details class="panel" open style="margin-top:14px"><summary>Activity log</summary><pre id="log" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>
 </main>
 <dialog id="box"><form method="dialog">
 <h2 id="title" style="margin-top:0;font-size:1.15rem"></h2><p id="text"></p>
@@ -327,27 +298,23 @@ HTML = STYLE + """<header><h1>Mapped product tracker</h1>LOGOUT</header>
 </form></dialog>
 <script>
 const FILTERS=['All','OK','Price changed','Image changed','Fulfiller changed','Out of stock','Check failed'];
-let rows=[], table=true, filter='All', again=false, timer;
+let rows=[], table=true, filter='All', busy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const match=(r,f)=>f=='All'||r.status.includes(f);
 const pic=(u,t)=>u?`<figure><img src="${esc(u)}" alt="${t} image">${t}</figure>`:'';
+function note(text){$('log').textContent=new Date().toLocaleTimeString()+'  '+text+'\\n'+$('log').textContent}
+window.onerror=m=>note('Page error: '+m);
 async function call(url,opt){
   try{const res=await fetch(url,opt);
     if(res.status==401){location.href='/login';return null}
-    const d=await res.json();
+    const d=await res.json().catch(()=>{throw new Error(`Server error ${res.status} on ${url}. See Vercel Logs.`)});
     if(!res.ok) throw new Error(d.error||'Request failed');return d;
-  }catch(e){$('note').textContent=e.message;return null}
+  }catch(e){$('note').textContent=e.message;note(e.message);return null}
 }
 async function load(){
-  clearTimeout(timer);
   const d=await call('/products'); if(!d) return;
-  rows=d.rows; if(d.problem) $('note').textContent=d.problem;
-  $('go').disabled=d.running; $('go').textContent=d.running?'Checking...':'Refresh now';
-  $('go').hidden=!d.can_check;
-  draw();
-  if(d.running) timer=setTimeout(load,4000);
-  else if(again){again=false;refresh()}
+  rows=d.rows; draw();
 }
 function pick(i){filter=FILTERS[i];draw()}
 function toggle(){table=!table;draw()}
@@ -380,7 +347,22 @@ function ask(title,text,ok,value){
   box.returnValue=''; box.showModal();
   return new Promise(done=>box.onclose=()=>done(box.returnValue=='ok'?(input.hidden?true:input.value):null));
 }
-async function refresh(){$('note').textContent='';await call('/refresh',{method:'POST'});load()}
+async function refresh(){
+  if(busy) return;
+  busy=true; $('go').disabled=true; $('note').textContent='';
+  await load();
+  const ids=rows.map(r=>r.pid);
+  note(`Checking ${ids.length} product(s)`);
+  for(let i=0;i<ids.length;i++){
+    $('go').textContent=`Checking ${i+1} of ${ids.length}...`;
+    const d=await call('/check/'+ids[i],{method:'POST'});
+    if(d&&d.problem) $('note').textContent=d.problem;
+    if(d) note(ids[i]+': '+(d.problem||'OK, '+d.found));
+    await load();
+    if(i<ids.length-1) await new Promise(done=>setTimeout(done,5000));
+  }
+  busy=false; $('go').disabled=false; $('go').textContent='Refresh now';
+}
 async function act(a,id){await call(`/${a}/${id}`,{method:'POST'});load()}
 async function removeOne(id){
   const r=rows.find(x=>x.pid===id);
@@ -395,7 +377,7 @@ async function editPrice(id){
 }
 async function addOne(e){
   e.preventDefault(); const form=e.target; $('note').textContent='';
-  if(await call('/add',{method:'POST',body:new FormData(form)})){form.reset();again=true;load()}
+  if(await call('/add',{method:'POST',body:new FormData(form)})){form.reset();await load();refresh()}
 }
 refresh();
 </script>"""
